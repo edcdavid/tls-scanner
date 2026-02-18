@@ -107,7 +107,17 @@ type PodInfo struct {
 	Image      string   // Container image
 	IPs        []string // List of IPs assigned to the pod
 	Containers []string // List of container names
+	NodeName   string   // Node where the pod is scheduled
 	Pod        *v1.Pod  `json:"-"` // The actual pod object
+}
+
+// HelperPodInfo identifies a helper DaemonSet pod on a specific node,
+// used for running nsenter commands against target containers on that node.
+type HelperPodInfo struct {
+	Name      string
+	Namespace string
+	Container string
+	NodeName  string
 }
 
 // ScanStatus represents the categorized result of scanning a port
@@ -213,6 +223,7 @@ type K8sClient struct {
 	configClient              *configclientset.Clientset
 	operatorClient            *operatorclientset.Clientset
 	mcfgClient                *mcfgclientset.Clientset
+	helperPods                map[string]HelperPodInfo // node name -> helper pod
 }
 
 var tlsVersionMap = map[string]string{

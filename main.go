@@ -151,6 +151,12 @@ func main() {
 			log.Fatalf("Could not create kubernetes client for --all-pods: %v", err)
 		}
 
+		// Discover helper DaemonSet pods for nsenter-based process discovery.
+		// If no helpers are found, fall back to direct exec into target containers.
+		if err := k8sClient.initHelperPods(); err != nil {
+			log.Printf("Warning: nsenter helper pods not available (%v). Will fall back to direct exec into target containers (requires lsof in container images).", err)
+		}
+
 		allPodsInfo = k8sClient.getAllPodsInfo() // get pod ip to pod name mapping
 
 		if *componentFilter != "" {

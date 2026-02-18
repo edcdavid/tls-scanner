@@ -184,6 +184,32 @@ EOF
         oc secrets link default pull-secret --for=pull -n "$NAMESPACE" 2>/dev/null || echo "    (pull-secret already linked to default SA)"
     fi
 
+    # Deploy helper DaemonSet for nsenter-based process discovery
+    HELPER_DS_TEMPLATE="helper-daemonset.yaml.template"
+    if [[ "$SCAN_MODE" == "pod" ]] && [ -f "$HELPER_DS_TEMPLATE" ]; then
+        echo "--> Deploying helper DaemonSet for nsenter-based process discovery..."
+        oc delete daemonset tls-scanner-helper -n "$NAMESPACE" --ignore-not-found=true
+        sed -e "s|\\\${SCANNER_IMAGE}|${SCANNER_IMAGE}|g" -e "s|\\\${NAMESPACE}|${NAMESPACE}|g" "$HELPER_DS_TEMPLATE" | oc apply -f -
+        check_error "Deploying helper DaemonSet"
+
+        echo "--> Waiting for helper DaemonSet pods to be ready..."
+        HELPER_READY=false
+        for i in {1..60}; do
+            DESIRED=$(oc get daemonset tls-scanner-helper -n "$NAMESPACE" -o jsonpath='{.status.desiredNumberScheduled}' 2>/dev/null || echo "0")
+            READY=$(oc get daemonset tls-scanner-helper -n "$NAMESPACE" -o jsonpath='{.status.numberReady}' 2>/dev/null || echo "0")
+            if [ "$DESIRED" -gt 0 ] && [ "$READY" -eq "$DESIRED" ]; then
+                echo "--> Helper DaemonSet is ready: ${READY}/${DESIRED} pods running."
+                HELPER_READY=true
+                break
+            fi
+            echo "    Helper DaemonSet: ${READY}/${DESIRED} pods ready. Waiting... (${i}/60)"
+            sleep 5
+        done
+        if ! $HELPER_READY; then
+            echo "Warning: Helper DaemonSet not fully ready after 5 minutes. Scanner will fall back to direct exec."
+        fi
+    fi
+
     echo "--> Applying Job manifest from template: ${JOB_TEMPLATE}"
     if [ ! -f "$JOB_TEMPLATE" ]; then
         echo "Error: Job template file not found: ${JOB_TEMPLATE}"
@@ -725,6 +751,8 @@ cleanup() {
     oc delete clusterrole tls-scanner-cross-namespace --ignore-not-found=true
     echo "--> Deleting Job '${JOB_NAME}'..."
     oc delete job "$JOB_NAME" -n "$NAMESPACE" --ignore-not-found=true
+    echo "--> Deleting helper DaemonSet..."
+    oc delete daemonset tls-scanner-helper -n "$NAMESPACE" --ignore-not-found=true
     echo "--> Deleting copied pull secret..."
     oc delete secret pull-secret -n "$NAMESPACE" --ignore-not-found=true
     

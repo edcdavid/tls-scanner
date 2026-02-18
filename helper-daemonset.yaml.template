@@ -1,0 +1,42 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: tls-scanner-helper
+  namespace: ${NAMESPACE}
+  labels:
+    app: tls-scanner-helper
+spec:
+  selector:
+    matchLabels:
+      app: tls-scanner-helper
+  template:
+    metadata:
+      labels:
+        app: tls-scanner-helper
+    spec:
+      serviceAccountName: default
+      hostPID: true
+      priorityClassName: system-cluster-critical
+      tolerations:
+      - operator: Exists
+      containers:
+      - name: helper
+        image: ${SCANNER_IMAGE}
+        command: ["sleep", "infinity"]
+        resources:
+          requests:
+            cpu: 10m
+            memory: 32Mi
+          limits:
+            cpu: 100m
+            memory: 128Mi
+        securityContext:
+          privileged: true
+        volumeMounts:
+        - name: host
+          mountPath: /host
+          readOnly: true
+      volumes:
+      - name: host
+        hostPath:
+          path: /

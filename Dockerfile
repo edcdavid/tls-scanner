@@ -15,8 +15,11 @@ ARG OC_VERSION=latest
 ARG UMOCI_VERSION=latest
 
 RUN dnf -y update && \
-    dnf install -y binutils file go podman runc jq skopeo nmap tar lsof && \
+    dnf install -y binutils file go podman runc jq skopeo nmap tar lsof util-linux procps-ng && \
     dnf clean all
+
+ARG CRICTL_VERSION=v1.31.0
+RUN curl -L "https://github.com/kubernetes-sigs/cri-tools/releases/download/${CRICTL_VERSION}/crictl-${CRICTL_VERSION}-linux-amd64.tar.gz" | tar -C /usr/local/bin -xz
 
 RUN wget -O "openshift-client-linux-${OC_VERSION}.tar.gz" "https://mirror.openshift.com/pub/openshift-v4/amd64/clients/ocp/${OC_VERSION}/openshift-client-linux.tar.gz" && \
     tar -C /usr/local/bin -xzvf "openshift-client-linux-$OC_VERSION.tar.gz" oc && \

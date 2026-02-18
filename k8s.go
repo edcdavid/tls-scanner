@@ -248,28 +248,33 @@ func (k *K8sClient) extractMaintainerFromPod(pod v1.Pod) string {
 	return "unknown"
 }
 
-func max(a, b int) int {
-	if a > b {
-		return a
+// getProcessMapForPod gets listening ports and processes for a pod.
+// It tries nsenter via helper DaemonSet pods first (no dependency on target
+// container tools), then falls back to direct exec into the target container.
+func (k *K8sClient) getProcessMapForPod(pod PodInfo) (map[string]map[int]string, map[string]map[int]ListenInfo, error) {
+	if len(pod.Containers) == 0 {
+		return make(map[string]map[int]string), make(map[string]map[int]ListenInfo), nil
 	}
-	return b
+
+	// Try nsenter approach first if helper pods are available
+	if k.helperPods != nil {
+		processMap, listenInfoMap, err := k.getProcessMapNSEnter(pod)
+		if err == nil {
+			return processMap, listenInfoMap, nil
+		}
+		log.Printf("nsenter process discovery failed for pod %s/%s: %v, falling back to direct exec", pod.Namespace, pod.Name, err)
+	}
+
+	// Fallback: direct exec into the target container (original approach)
+	return k.getProcessMapDirectExec(pod)
 }
 
-// getProcessMapForPod executes a single lsof command to get all listening ports and processes for a pod
-// Returns both the process map and listen info map with listen addresses
-func (k *K8sClient) getProcessMapForPod(pod PodInfo) (map[string]map[int]string, map[string]map[int]ListenInfo, error) {
-	processMap := make(map[string]map[int]string)
-	listenInfoMap := make(map[string]map[int]ListenInfo)
-	if len(pod.Containers) == 0 {
-		return processMap, listenInfoMap, nil
-	}
-
-	// lsof command to get port and command name for all listening TCP ports
+// getProcessMapDirectExec executes lsof directly inside the target container.
+// This is the original approach that requires lsof to be present in the container image.
+func (k *K8sClient) getProcessMapDirectExec(pod PodInfo) (map[string]map[int]string, map[string]map[int]ListenInfo, error) {
 	command := []string{"/bin/sh", "-c", "lsof -i -sTCP:LISTEN -P -n -F cn"}
-
-	// We only need to run this in one container, as networking is shared across the pod
 	containerName := pod.Containers[0]
-	log.Printf("Executing lsof command in pod %s/%s, container %s: %v", pod.Namespace, pod.Name, containerName, command)
+	log.Printf("Direct exec: running lsof in pod %s/%s, container %s", pod.Namespace, pod.Name, containerName)
 
 	req := k.clientset.CoreV1().RESTClient().Post().
 		Resource("pods").
@@ -297,7 +302,6 @@ func (k *K8sClient) getProcessMapForPod(pod PodInfo) (map[string]map[int]string,
 		Stderr: &stderr,
 	})
 
-	// Always log stdout and stderr for debugging purposes
 	log.Printf("lsof command for pod %s/%s finished.", pod.Namespace, pod.Name)
 	log.Printf("lsof stdout:\n%s", stdout.String())
 	log.Printf("lsof stderr:\n%s", stderr.String())
@@ -310,8 +314,15 @@ func (k *K8sClient) getProcessMapForPod(pod PodInfo) (map[string]map[int]string,
 		log.Printf("lsof command returned empty stdout for pod %s/%s. This could be normal (no listening processes) or an issue.", pod.Namespace, pod.Name)
 	}
 
-	// Parse the lsof output
-	scanner := bufio.NewScanner(&stdout)
+	return parseLsofOutput(stdout.String(), pod)
+}
+
+// parseLsofOutput parses lsof -F cn output into process and listen info maps.
+func parseLsofOutput(output string, pod PodInfo) (map[string]map[int]string, map[string]map[int]ListenInfo, error) {
+	processMap := make(map[string]map[int]string)
+	listenInfoMap := make(map[string]map[int]ListenInfo)
+
+	scanner := bufio.NewScanner(strings.NewReader(output))
 	var currentProcess string
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -324,14 +335,12 @@ func (k *K8sClient) getProcessMapForPod(pod PodInfo) (map[string]map[int]string,
 			case 'c':
 				currentProcess = fieldValue
 			case 'n':
-				// Format is expected to be something like *:port, 127.0.0.1:port, or IP:port
 				parts := strings.Split(fieldValue, ":")
 				if len(parts) == 2 {
 					listenAddr := parts[0]
 					portStr := parts[1]
 					port, err := strconv.Atoi(portStr)
 					if err == nil {
-						// Map all pod IPs to this port and process
 						for _, ip := range pod.IPs {
 							if _, ok := processMap[ip]; !ok {
 								processMap[ip] = make(map[int]string)
@@ -600,6 +609,7 @@ func (k *K8sClient) getAllPodsInfo() []PodInfo {
 			IPs:        []string{pod.Status.PodIP}, // Store as slice
 			Image:      image,
 			Containers: containerNames,
+			NodeName:   pod.Spec.NodeName,
 			Pod:        &pod, // Store the full pod object for port discovery
 		}
 		allPodsInfo = append(allPodsInfo, podInfo)
