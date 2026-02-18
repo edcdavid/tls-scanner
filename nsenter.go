@@ -118,11 +118,16 @@ func (k *K8sClient) getContainerPID(containerID, runtime string, helper HelperPo
 	return pid, nil
 }
 
-// execNSEnter runs a command inside a container's network and PID namespace
-// using nsenter, executed from the helper pod on the same node.
-// It includes retry logic matching certsuite's pattern.
+// execNSEnter runs a command inside a container's network namespace using nsenter,
+// executed from the helper pod on the same node.
+// Only enters the network namespace (-n), matching the certsuite pattern.
+// The command runs with the helper pod's filesystem, so all tools installed
+// in the scanner image (lsof, ss, etc.) are available.
 func (k *K8sClient) execNSEnter(helper HelperPodInfo, pid int, command string) (stdout, stderr string, err error) {
-	nsenterCmd := fmt.Sprintf("nsenter -t %d -n -p -- %s", pid, command)
+	// Match certsuite: only -n (network namespace), no -p, no --
+	// This ensures the command runs with the helper pod's mount namespace
+	// (filesystem), so tools from the scanner image are available.
+	nsenterCmd := fmt.Sprintf("nsenter -t %d -n %s", pid, command)
 
 	for attempt := 1; attempt <= nsenterRetries; attempt++ {
 		stdout, stderr, err = k.execInHelper(helper, nsenterCmd)
@@ -168,9 +173,9 @@ func (k *K8sClient) execInHelper(helper HelperPodInfo, command string) (string, 
 	return stdoutBuf.String(), stderrBuf.String(), err
 }
 
-// getProcessMapNSEnter uses nsenter to run lsof inside the target container's
-// network and PID namespace via the helper pod. This avoids requiring lsof
-// to be installed in the target container image.
+// getProcessMapNSEnter uses nsenter to run ss/lsof inside the target container's
+// network namespace via the helper pod. Only the network namespace is entered,
+// so all tools from the helper pod's filesystem (scanner image) are available.
 func (k *K8sClient) getProcessMapNSEnter(pod PodInfo) (map[string]map[int]string, map[string]map[int]ListenInfo, error) {
 	processMap := make(map[string]map[int]string)
 	listenInfoMap := make(map[string]map[int]ListenInfo)
@@ -196,30 +201,12 @@ func (k *K8sClient) getProcessMapNSEnter(pod PodInfo) (map[string]map[int]string
 	}
 	log.Printf("Pod %s/%s: container PID=%d", pod.Namespace, pod.Name, pid)
 
-	// Run lsof inside the container's network+PID namespace using tools from the helper pod
-	stdout, stderr, err := k.execNSEnter(helper, pid, "lsof -i -sTCP:LISTEN -P -n -F cn")
+	// Try ss first (most reliable -- only needs network namespace, uses helper pod's tools)
+	stdout, stderr, err := k.execNSEnter(helper, pid, "ss -tlnH")
 	if err != nil {
-		// Fall back to ss if lsof fails (e.g. not available in namespace context)
-		log.Printf("lsof via nsenter failed for pod %s/%s (stderr: %s), falling back to ss: %v", pod.Namespace, pod.Name, stderr, err)
-		return k.getProcessMapNSEnterSS(pod, helper, pid)
-	}
-
-	if strings.TrimSpace(stdout) == "" {
-		log.Printf("nsenter lsof returned empty output for pod %s/%s (no listening processes)", pod.Namespace, pod.Name)
-		return processMap, listenInfoMap, nil
-	}
-
-	return parseLsofOutput(stdout, pod)
-}
-
-// getProcessMapNSEnterSS is a fallback that uses ss instead of lsof via nsenter.
-func (k *K8sClient) getProcessMapNSEnterSS(pod PodInfo, helper HelperPodInfo, pid int) (map[string]map[int]string, map[string]map[int]ListenInfo, error) {
-	processMap := make(map[string]map[int]string)
-	listenInfoMap := make(map[string]map[int]ListenInfo)
-
-	stdout, stderr, err := k.execNSEnter(helper, pid, "ss -tlnpH")
-	if err != nil {
-		return processMap, listenInfoMap, fmt.Errorf("ss via nsenter also failed for pod %s/%s: %v (stderr: %s)", pod.Namespace, pod.Name, err, stderr)
+		log.Printf("ss via nsenter failed for pod %s/%s (stderr: %s): %v", pod.Namespace, pod.Name, stderr, err)
+		// Try reading /proc/net/tcp from the host filesystem as last resort
+		return k.getProcessMapFromProc(pod, helper, pid)
 	}
 
 	if strings.TrimSpace(stdout) == "" {
@@ -230,8 +217,107 @@ func (k *K8sClient) getProcessMapNSEnterSS(pod PodInfo, helper HelperPodInfo, pi
 	return parseSSOutput(stdout, pod)
 }
 
-// parseSSOutput parses ss -tlnpH output into process and listen info maps.
-// ss output format: LISTEN  0  128  *:8443  *:*  users:(("kube-rbac-proxy",pid=1,fd=7))
+// getProcessMapFromProc reads /host/proc/<pid>/net/tcp directly from the host
+// filesystem through the helper pod. This is the most reliable fallback since
+// it doesn't require any tools inside namespaces.
+func (k *K8sClient) getProcessMapFromProc(pod PodInfo, helper HelperPodInfo, pid int) (map[string]map[int]string, map[string]map[int]ListenInfo, error) {
+	processMap := make(map[string]map[int]string)
+	listenInfoMap := make(map[string]map[int]ListenInfo)
+
+	// Read /proc/<pid>/net/tcp from the host filesystem (mounted at /host)
+	// This shows TCP sockets in the container's network namespace
+	cmd := fmt.Sprintf("cat /host/proc/%d/net/tcp /host/proc/%d/net/tcp6 2>/dev/null", pid, pid)
+	stdout, stderr, err := k.execInHelper(helper, cmd)
+	if err != nil {
+		return processMap, listenInfoMap, fmt.Errorf("failed to read /proc/net/tcp for pid %d: %v (stderr: %s)", pid, err, stderr)
+	}
+
+	if strings.TrimSpace(stdout) == "" {
+		return processMap, listenInfoMap, nil
+	}
+
+	return parseProcNetTCP(stdout, pod)
+}
+
+// parseProcNetTCP parses /proc/net/tcp output to extract listening ports.
+// Format: sl local_address rem_address st tx_queue:rx_queue ...
+// local_address is hex IP:port, st=0A means LISTEN
+func parseProcNetTCP(output string, pod PodInfo) (map[string]map[int]string, map[string]map[int]ListenInfo, error) {
+	processMap := make(map[string]map[int]string)
+	listenInfoMap := make(map[string]map[int]ListenInfo)
+
+	lines := strings.Split(output, "\n")
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "sl") {
+			continue // skip header
+		}
+
+		fields := strings.Fields(line)
+		if len(fields) < 4 {
+			continue
+		}
+
+		// State 0A = LISTEN
+		if fields[3] != "0A" {
+			continue
+		}
+
+		// Parse local_address (hex format: ADDR:PORT)
+		addrParts := strings.Split(fields[1], ":")
+		if len(addrParts) != 2 {
+			continue
+		}
+
+		port64, err := strconv.ParseInt(addrParts[1], 16, 32)
+		if err != nil {
+			continue
+		}
+		port := int(port64)
+
+		// Determine listen address from hex
+		listenAddr := parseHexAddr(addrParts[0])
+
+		for _, ip := range pod.IPs {
+			if _, ok := processMap[ip]; !ok {
+				processMap[ip] = make(map[int]string)
+			}
+			if _, ok := listenInfoMap[ip]; !ok {
+				listenInfoMap[ip] = make(map[int]ListenInfo)
+			}
+			processMap[ip][port] = ""
+			listenInfoMap[ip][port] = ListenInfo{
+				Port:          port,
+				ListenAddress: listenAddr,
+				ProcessName:   "",
+			}
+			log.Printf("proc/net/tcp: pod %s/%s IP %s port %d (listen: %s)", pod.Namespace, pod.Name, ip, port, listenAddr)
+		}
+	}
+
+	return processMap, listenInfoMap, nil
+}
+
+// parseHexAddr converts a hex-encoded IP address from /proc/net/tcp to a string.
+func parseHexAddr(hex string) string {
+	if hex == "00000000" || hex == "00000000000000000000000000000000" {
+		return "*"
+	}
+	if len(hex) == 8 {
+		// IPv4: stored as little-endian 32-bit
+		b0, _ := strconv.ParseUint(hex[6:8], 16, 8)
+		b1, _ := strconv.ParseUint(hex[4:6], 16, 8)
+		b2, _ := strconv.ParseUint(hex[2:4], 16, 8)
+		b3, _ := strconv.ParseUint(hex[0:2], 16, 8)
+		return fmt.Sprintf("%d.%d.%d.%d", b0, b1, b2, b3)
+	}
+	// IPv6 or unknown
+	return "*"
+}
+
+// parseSSOutput parses ss -tlnH output into process and listen info maps.
+// ss -tlnH output format: LISTEN  0  128  *:8443  *:*
+// (no process info since we only enter network namespace, not PID namespace)
 func parseSSOutput(output string, pod PodInfo) (map[string]map[int]string, map[string]map[int]ListenInfo, error) {
 	processMap := make(map[string]map[int]string)
 	listenInfoMap := make(map[string]map[int]ListenInfo)
@@ -244,8 +330,8 @@ func parseSSOutput(output string, pod PodInfo) (map[string]map[int]string, map[s
 		}
 
 		fields := strings.Fields(line)
-		// ss -tlnpH output: State Recv-Q Send-Q Local-Address:Port Peer-Address:Port Process
-		if len(fields) < 5 {
+		// ss -tlnH output: State Recv-Q Send-Q Local-Address:Port Peer-Address:Port [Process]
+		if len(fields) < 4 {
 			continue
 		}
 
@@ -262,16 +348,14 @@ func parseSSOutput(output string, pod PodInfo) (map[string]map[int]string, map[s
 			continue
 		}
 
-		// Clean up listen address
 		if listenAddr == "*" || listenAddr == "0.0.0.0" || listenAddr == "[::]" {
 			listenAddr = "*"
 		}
 
-		// Extract process name from the users: field if present
+		// Extract process name if available (only present with -p flag and PID namespace access)
 		processName := ""
 		for _, field := range fields {
 			if strings.HasPrefix(field, "users:") {
-				// Format: users:(("name",pid=N,fd=N))
 				start := strings.Index(field, "((\"")
 				if start != -1 {
 					end := strings.Index(field[start+3:], "\"")
@@ -302,4 +386,3 @@ func parseSSOutput(output string, pod PodInfo) (map[string]map[int]string, map[s
 
 	return processMap, listenInfoMap, nil
 }
-

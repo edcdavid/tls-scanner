@@ -269,12 +269,35 @@ func (k *K8sClient) getProcessMapForPod(pod PodInfo) (map[string]map[int]string,
 	return k.getProcessMapDirectExec(pod)
 }
 
-// getProcessMapDirectExec executes lsof directly inside the target container.
-// This is the original approach that requires lsof to be present in the container image.
+// getProcessMapDirectExec executes lsof or ss directly inside the target container.
+// This is the fallback approach when nsenter helper pods are not available.
+// It tries lsof first, then ss, since target containers may not have either tool.
 func (k *K8sClient) getProcessMapDirectExec(pod PodInfo) (map[string]map[int]string, map[string]map[int]ListenInfo, error) {
-	command := []string{"/bin/sh", "-c", "lsof -i -sTCP:LISTEN -P -n -F cn"}
 	containerName := pod.Containers[0]
-	log.Printf("Direct exec: running lsof in pod %s/%s, container %s", pod.Namespace, pod.Name, containerName)
+
+	// Try lsof first
+	log.Printf("Direct exec: trying lsof in pod %s/%s, container %s", pod.Namespace, pod.Name, containerName)
+	processMap, listenInfoMap, err := k.execToolInPod(pod, containerName, "lsof -i -sTCP:LISTEN -P -n -F cn", parseLsofOutput)
+	if err == nil {
+		return processMap, listenInfoMap, nil
+	}
+	log.Printf("Direct exec lsof failed for pod %s/%s: %v, trying ss...", pod.Namespace, pod.Name, err)
+
+	// Fallback to ss
+	processMap, listenInfoMap, err = k.execToolInPod(pod, containerName, "ss -tlnpH", parseSSOutput)
+	if err == nil {
+		return processMap, listenInfoMap, nil
+	}
+	log.Printf("Direct exec ss also failed for pod %s/%s: %v", pod.Namespace, pod.Name, err)
+
+	return nil, nil, fmt.Errorf("no process discovery tool (lsof, ss) available in pod %s/%s container %s", pod.Namespace, pod.Name, containerName)
+}
+
+// execToolInPod runs a shell command inside a target pod container and parses the output.
+func (k *K8sClient) execToolInPod(pod PodInfo, containerName, shellCmd string,
+	parser func(string, PodInfo) (map[string]map[int]string, map[string]map[int]ListenInfo, error),
+) (map[string]map[int]string, map[string]map[int]ListenInfo, error) {
+	command := []string{"/bin/sh", "-c", shellCmd}
 
 	req := k.clientset.CoreV1().RESTClient().Post().
 		Resource("pods").
@@ -302,19 +325,15 @@ func (k *K8sClient) getProcessMapDirectExec(pod PodInfo) (map[string]map[int]str
 		Stderr: &stderr,
 	})
 
-	log.Printf("lsof command for pod %s/%s finished.", pod.Namespace, pod.Name)
-	log.Printf("lsof stdout:\n%s", stdout.String())
-	log.Printf("lsof stderr:\n%s", stderr.String())
-
 	if err != nil {
-		return nil, nil, fmt.Errorf("exec failed on pod %s: %v, stdout: %s, stderr: %s", pod.Name, err, stdout.String(), stderr.String())
+		return nil, nil, fmt.Errorf("%q failed on pod %s: %v (stderr: %s)", shellCmd, pod.Name, err, stderr.String())
 	}
 
 	if stdout.Len() == 0 {
-		log.Printf("lsof command returned empty stdout for pod %s/%s. This could be normal (no listening processes) or an issue.", pod.Namespace, pod.Name)
+		log.Printf("%q returned empty stdout for pod %s/%s (may be normal)", shellCmd, pod.Namespace, pod.Name)
 	}
 
-	return parseLsofOutput(stdout.String(), pod)
+	return parser(stdout.String(), pod)
 }
 
 // parseLsofOutput parses lsof -F cn output into process and listen info maps.
